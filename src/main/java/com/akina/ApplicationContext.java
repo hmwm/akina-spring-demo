@@ -1,12 +1,11 @@
 package com.akina;
 
-import javax.xml.xpath.XPath;
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
-import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
@@ -31,10 +30,16 @@ public class ApplicationContext {
 
     // 检查重复名使用的map
     // 就是你的全局注册表，每个 beanName 对应一个 BeanDefinition。
-    private Map<String, BeanDefinition> beanDefinitionMap = new HashMap<>();
+    private final Map<String, BeanDefinition> beanDefinitionMap = new HashMap<>();
 
     // IOC容器
-    private Map<String, Object> ioc = new HashMap<>();
+    private final Map<String, Object> ioc = new HashMap<>();
+
+    // loadingIoc 二级缓存，实际上就是存放一个
+    // 半成品（没有初始化完成的对象），等加载完成后，再替换为实际的对象
+    private final Map<String, Object> loadingIoc = new HashMap<>();
+
+    private final List<BeanPostProcessor> beanPostProcessors = new ArrayList<>();
 
     /*
         拿对象
@@ -49,23 +54,46 @@ public class ApplicationContext {
             按名字取：直接命中，效率高。
          */
     public Object getBean(String beanName) {
-        return this.ioc.get(beanName);
+        if (beanName == null) return null;
+
+        Object bean = this.ioc.get(beanName);
+        if (bean != null) return bean;
+
+        if (beanDefinitionMap.containsKey(beanName)) {
+            bean = creatBean(beanDefinitionMap.get(beanName));
+            return bean;
+        }
+        return null;
     }
 
     public <T> T getBean(Class<T> beanType) {
-        return this.ioc.values().stream()
-                .filter(bean -> beanType.isAssignableFrom(bean.getClass())) // 这个判断等价于：“bean 的类型是否可以赋值给 beanType”。
-                // beanType.isAssignableFrom(...)：判断类型是否兼容。
-                .map(bean -> (T)bean)
-                .findAny()
-                .orElse(null);
+        String beanName = this.beanDefinitionMap.values().stream()
+                .filter(bd -> beanType.isAssignableFrom(bd.getBeanType()))
+                .map(BeanDefinition::getBeanName)
+                .findFirst().orElse(null);
+
+        return (T) getBean(beanName);
+
+//        return this.ioc.values().stream()
+//                .filter(bean -> beanType.isAssignableFrom(bean.getClass())) // 这个判断等价于：“bean 的类型是否可以赋值给 beanType”。
+//                // beanType.isAssignableFrom(...)：判断类型是否兼容。
+//                .map(bean -> (T)bean)
+//                .findAny()
+//                .orElse(null);
     }
 
     public <T> List<T> getBeans(Class<T> beanType) {
-        return this.ioc.values().stream()
-                .filter(bean -> beanType.isAssignableFrom(bean.getClass()))
-                .map(bean -> (T)bean)
+        return this.beanDefinitionMap.values().stream()
+                .filter(bd -> beanType.isAssignableFrom(bd.getBeanType()))
+                .map(BeanDefinition::getBeanName)
+                .map(this::getBean)
+                .map((bean) -> (T) bean)
                 .toList();
+
+//        return this.ioc.values().stream()
+//                .filter(bean -> beanType.isAssignableFrom(bean.getClass()))
+//                .map(bean -> (T)bean)
+//                .toList();
     }
 
     /*
@@ -81,37 +109,86 @@ public class ApplicationContext {
     public void initContext(String packageName) throws Exception {
         // c.isAnnotationPresent(Component.class) 用反射判断
         scanPackage(packageName).stream()
-                .filter(this::scanCreate)   // 筛选
-                .map(this::wrapper)         // 映射
-                .forEach(this::creatBean);  // 消费
+                .filter(this::canCreate)// 筛选
+                .forEach(this::wrapper); // 映射
+
+        initBeanPostProcessor();
+
+        beanDefinitionMap.values().forEach(this::creatBean);  // 消费
 //        List<Class<?>> componentClassList =
 //                scanPackage(packageName).stream().filter(c -> c.isAnnotationPresent(Component.class)).toList();
     }
 
-    protected boolean scanCreate(Class<?> clazz) {
+    private void initBeanPostProcessor() {
+        beanDefinitionMap.values().stream()
+                .filter(bd -> BeanPostProcessor.class.isAssignableFrom(bd.getBeanType()))
+                .map(this::creatBean)
+                .map((bean) -> (BeanPostProcessor) bean)
+                .forEach(beanPostProcessors::add);
+    }
+
+    protected boolean canCreate(Class<?> clazz) {
         return clazz.isAnnotationPresent(Component.class);
     }
 
-    protected void creatBean(BeanDefinition beanDefinition) {
+    protected Object creatBean(BeanDefinition beanDefinition) {
         String beanName = beanDefinition.getBeanName();
-        if (ioc.containsKey(beanName)) return;
-        doCreateBean(beanDefinition);
+        if (ioc.containsKey(beanName)) {
+            return ioc.get(beanName);
+        }
+        if (loadingIoc.containsKey(beanName)) {
+            return loadingIoc.get(beanName);
+        }
+        return doCreateBean(beanDefinition);
     }
 
-    private void doCreateBean(BeanDefinition beanDefinition) {
+    private Object doCreateBean(BeanDefinition beanDefinition) {
         Constructor<?> constructor = beanDefinition.getConstructor();
         Object bean = null;
+        /*
+        Bean 的生命周期流程是：实例化 → 依赖注入 → 初始化(@PostConstruct) → 使用
+         */
         try {
-            bean = constructor.newInstance();
-            Method postConstructMethod = beanDefinition.getPostConstructMethod();
-            if (postConstructMethod != null) {
-                postConstructMethod.invoke(bean);
-            }
+            bean = constructor.newInstance();                       // 实例化
+            loadingIoc.put(beanDefinition.getBeanName(), bean);
+            autowiredBean(bean, beanDefinition);                    // 依赖注入
+            bean = initializeBean(bean, beanDefinition);            // 初始化
+
+            // BeanPostProcessor处理后重新赋值（最后拿到的）bean和初始化的bean可能不是一个bean了
+            loadingIoc.remove(beanDefinition.getBeanName());
             ioc.put(beanDefinition.getBeanName(), bean);
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
+        return bean;
+    }
 
+    private Object initializeBean(Object bean, BeanDefinition beanDefinition) throws InvocationTargetException, IllegalAccessException {
+        //前操作
+        for (BeanPostProcessor beanPostProcessor : beanPostProcessors) {
+            bean = beanPostProcessor.beforeInitializationBean(bean, beanDefinition.getBeanName());
+        }
+
+        // 初始化
+        Method postConstructMethod = beanDefinition.getPostConstructMethod();
+        if (postConstructMethod != null) {
+            postConstructMethod.invoke(bean);
+        }
+
+        // 后操作
+        for (BeanPostProcessor beanPostProcessor : beanPostProcessors) {
+            bean = beanPostProcessor.afterInitializationBean(bean, beanDefinition.getBeanName());
+        }
+
+        return bean;
+    }
+
+    private void autowiredBean(Object bean, BeanDefinition beanDefinition) throws IllegalAccessException {
+        for (Field autowiredField : beanDefinition.getAutowiredFields()) {
+            autowiredField.setAccessible(true);
+            // 这里默认规定固定按类型get，丢给ioc处理获得bean
+            autowiredField.set(bean, getBean(autowiredField.getType()));
+        }
     }
 
     protected BeanDefinition wrapper(Class<?> beanClass) {

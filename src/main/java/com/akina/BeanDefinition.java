@@ -1,8 +1,12 @@
 package com.akina;
 
+import com.akina.sub.Autowired;
+
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Arrays;
+import java.util.List;
 
 /**
  * @author Akina
@@ -14,15 +18,20 @@ import java.util.Arrays;
  */
 public class BeanDefinition {
 
-    private String beanName;
+    private final String beanName;
 
-    private Constructor<?> constructor;
+    private final Constructor<?> constructor;
 
-    private Method postConstructMethod;
+    private final Method postConstructMethod;
+
+    private final List<Field> autowiredFields;
+
+    private final Class<?> beanType;
     /*
     定义阶段
      */
     public BeanDefinition(Class<?> beanClass) {
+        this.beanType = beanClass;
         Component component = beanClass.getDeclaredAnnotation(Component.class);
         this.beanName = component.name().isEmpty() ? beanClass.getSimpleName() : component.name();
         try {
@@ -31,6 +40,9 @@ public class BeanDefinition {
                     .filter(m -> m.isAnnotationPresent(AkinaPostConstruct.class))
                     .findFirst()
                     .orElse(null);
+            this.autowiredFields = Arrays.stream(beanClass.getDeclaredFields())
+                    .filter(f -> f.isAnnotationPresent(Autowired.class))
+                    .toList();
         } catch (NoSuchMethodException e) {
             throw new RuntimeException(e);
         }
@@ -46,5 +58,13 @@ public class BeanDefinition {
 
     public Method getPostConstructMethod() {
         return postConstructMethod;
+    }
+
+    public List<Field> getAutowiredFields() {
+        return autowiredFields;
+    }
+
+    public Class<?> getBeanType() {
+        return beanType;
     }
 }
